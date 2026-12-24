@@ -27,6 +27,8 @@ public sealed class Simulator
         public float HeightMult;
     }
 
+    sealed record FieldAddr(string Name);
+
     static double D(object o) => o switch { float f => f, double d => d, int i => i, long l => l, _ => throw new InvalidOperationException("not numeric: " + o) };
 
     object Run(MethodDefinition m, object?[] args, Env env, int depth = 0)
@@ -56,7 +58,15 @@ public sealed class Simulator
                 case Code.Ldc_R4: st.Push((float)i.Operand); break;
                 case Code.Ldc_R8: st.Push((double)i.Operand); break;
                 case Code.Ldc_I4: st.Push((int)i.Operand); break;
-                case Code.Ldfld: { st.Pop(); st.Push(env.Fields[((FieldReference)i.Operand).Name]); break; }
+                case Code.Ldfld:
+                {
+                    // a field read through a struct field address (ldflda yLimit; ldfld Start) is keyed "yLimit.Start"
+                    var owner = st.Pop();
+                    var name = ((FieldReference)i.Operand).Name;
+                    st.Push(env.Fields[owner is FieldAddr fa ? fa.Name + "." + name : name]);
+                    break;
+                }
+                case Code.Ldflda: { st.Pop(); st.Push(new FieldAddr(((FieldReference)i.Operand).Name)); break; }
                 case Code.Add: case Code.Sub: case Code.Mul: case Code.Div:
                 {
                     var b = st.Pop(); var a = st.Pop();
@@ -217,13 +227,22 @@ public sealed class Simulator
         int locked = Convert.ToInt32(((TypeDefinition)cc!.Fields.First(f => f.Name == "mode").FieldType).Fields.First(f => f.Name == "LOCKED").Constant);
         bad = 0; n = 0;
         env.HeightMult = m43;
+        bool minMax = cc.Fields.FirstOrDefault(f => f.Name == "yLimit") is { } yl && SemanticVerifier.IsMinMax(yl.FieldType);
+        // scene windows to try: (lo, hi). the original release only has a top limit (bottom is 8.3);
+        // later builds give both, and an open edge is float.MinValue / float.MaxValue
+        var sceneWindows = minMax
+            ? new[] { (HalfH, 50f), (11f, 47f), (float.MinValue, 50f), (HalfH, float.MaxValue), (float.MinValue, float.MaxValue) }
+            : new[] { (HalfH, 50f) };
+        foreach (var (wlo, whi) in sceneWindows)
         foreach (int mode in new[] { 0, 1, locked, 3, 6 })
             foreach (float y in new[] { 0f, 9f, 12f, 25f, 60f })
             {
-                env.Fields["mode"] = mode; env.Fields["yLockMin"] = 20f; env.Fields["yLockMax"] = 30f; env.Fields["yLimit"] = 50f;
+                env.Fields["mode"] = mode; env.Fields["yLockMin"] = 20f; env.Fields["yLockMax"] = 30f;
+                if (minMax) { env.Fields["yLimit.Start"] = wlo; env.Fields["yLimit.End"] = whi; }
+                else env.Fields["yLimit"] = whi;
                 float got = (float)D(Run(fixM, new object?[] { null, y }, env));
-                float want = mode == locked ? ModelAdjustY(y, 20f, 30f, m43) : ModelAdjustY(y, HalfH, 50f, m43);
-                n++; if (Math.Abs(got - want) > 1e-4f) bad++;
+                float want = mode == locked ? ModelAdjustY(y, 20f, 30f, m43) : ModelAdjustY(y, wlo, whi, m43);
+                n++; if (!(Math.Abs(got - want) <= 1e-4f)) bad++;
             }
         checks.Check(bad == 0, $"Fix43Y uses the lock window in LOCKED mode and the scene window otherwise ({n} cases)");
     }
