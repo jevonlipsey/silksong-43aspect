@@ -20,6 +20,8 @@ public sealed class SemanticVerifier
         this.checks = checks; this.orig = orig; this.patched = patched; this.diff = diff;
     }
 
+    public static bool IsMinMax(TypeReference t) => t.Name == "MinMaxFloat" && t.Namespace == "TeamCherry.SharedUtils";
+
     static MethodDefinition? M(ModuleDefinition mod, string type, string name) =>
         mod.GetType(type)?.Methods.FirstOrDefault(m => m.Name == name);
 
@@ -129,21 +131,41 @@ public sealed class SemanticVerifier
                 checks.Check(same && bad == 0, $"all other instructions and branch targets identical to the original ({bad} mismatches)");
                 checks.Check(retargets >= 1, $"{retargets} branch(es) into the join point now run the new block");
             }
-            // the original clamp literals are still there (we did not move the 16:9 bounds)
-            checks.Check(lp.Body.Instructions.Count(i => i.OpCode == OpCodes.Ldc_R4 && (float)i.Operand == 8.3f) == 2 &&
-                         lp.Body.Instructions.Count(i => i.OpCode == OpCodes.Ldc_R4 && (float)i.Operand == 14.6f) == 2,
-                "LateUpdate keeps the game's own 8.3 / 14.6 clamps");
-
             var cc = patched.GetType("CameraController")!;
-            var fieldsUsed = fix.Body.Instructions.Where(i => i.OpCode == OpCodes.Ldfld).Select(i => ((FieldReference)i.Operand).Name).Distinct().OrderBy(x => x).ToList();
-            checks.Check(fieldsUsed.SequenceEqual(new[] { "mode", "yLimit", "yLockMax", "yLockMin" }), $"Fix43Y reads only mode, yLockMin, yLockMax, yLimit ({string.Join(",", fieldsUsed)})");
+            bool minMax = cc.Fields.FirstOrDefault(f => f.Name == "yLimit") is { } yl && IsMinMax(yl.FieldType);
+
+            // the original clamp literals are still there (we did not move the 16:9 bounds). the original
+            // release sets them in LateUpdate; later builds moved them into GetTilemapInfo (which must be
+            // untouched, the whole-module diff above already requires that)
+            var clampHost = minMax ? M(patched, "CameraController", "GetTilemapInfo") : lp;
+            checks.Check(clampHost != null &&
+                         clampHost.Body.Instructions.Count(i => i.OpCode == OpCodes.Ldc_R4 && (float)i.Operand == 8.3f) == 2 &&
+                         clampHost.Body.Instructions.Count(i => i.OpCode == OpCodes.Ldc_R4 && (float)i.Operand == 14.6f) == 2,
+                $"{(minMax ? "GetTilemapInfo" : "LateUpdate")} keeps the game's own 8.3 / 14.6 clamps");
+
+            var fieldsUsed = fix.Body.Instructions.Where(i => i.OpCode == OpCodes.Ldfld || i.OpCode == OpCodes.Ldflda)
+                .Select(i => ((FieldReference)i.Operand).Name).Distinct().OrderBy(x => x, StringComparer.Ordinal).ToList();
+            var wantFields = minMax
+                ? new[] { "End", "Start", "mode", "yLimit", "yLockMax", "yLockMin" }
+                : new[] { "mode", "yLimit", "yLockMax", "yLockMin" };
+            checks.Check(fieldsUsed.SequenceEqual(wantFields), $"Fix43Y reads only {string.Join(", ", wantFields)} ({string.Join(",", fieldsUsed)})");
+            if (minMax)
+            {
+                var mm = fix.Body.Instructions.Where(i => i.OpCode == OpCodes.Ldfld && ((FieldReference)i.Operand).Name is "Start" or "End").ToList();
+                checks.Check(mm.Count == 2 && mm.All(i => i.Previous.OpCode == OpCodes.Ldflda && ((FieldReference)i.Previous.Operand).Name == "yLimit"
+                                                          && ((FieldReference)i.Operand).FieldType.MetadataType == MetadataType.Single),
+                    "Fix43Y reads yLimit.Start and yLimit.End through the yLimit field address");
+            }
             var modeEnum = (TypeDefinition)cc.Fields.First(f => f.Name == "mode").FieldType;
             int locked = Convert.ToInt32(modeEnum.Fields.First(f => f.Name == "LOCKED").Constant);
             var cmp = fix.Body.Instructions.First(i => i.OpCode == OpCodes.Ldc_I4);
             checks.Check(Convert.ToInt32(cmp.Operand) == locked, $"Fix43Y compares mode with CameraMode.LOCKED ({locked})");
             var calls = fix.Body.Instructions.Where(i => i.OpCode == OpCodes.Call).Select(i => ((MethodReference)i.Operand).Name).ToList();
             checks.Check(calls.SequenceEqual(new[] { "get_CurrentMainCamHeightMult", "AdjustY" }), $"Fix43Y calls ForceCameraAspect.CurrentMainCamHeightMult then AdjustY ({string.Join(",", calls)})");
-            checks.Check(fix.Body.Instructions.Any(i => i.OpCode == OpCodes.Ldc_R4 && (float)i.Operand == 8.3f), "Fix43Y falls back to the scene lower bound 8.3");
+            if (minMax)
+                checks.Check(fix.Body.Instructions.All(i => i.OpCode != OpCodes.Ldc_R4), "Fix43Y takes the scene window from the game (no hardcoded bounds)");
+            else
+                checks.Check(fix.Body.Instructions.Any(i => i.OpCode == OpCodes.Ldc_R4 && (float)i.Operand == 8.3f), "Fix43Y falls back to the scene lower bound 8.3");
         }
 
         checks.Section($"helper type {Helper}");

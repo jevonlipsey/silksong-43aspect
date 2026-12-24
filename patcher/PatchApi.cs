@@ -134,7 +134,7 @@ public sealed class StubResolver : IAssemblyResolver
 /// and by the browser (wasm) host, so it does no file or console i/o of its own.
 public static class PatchApi
 {
-    public const string Version = "v1.0";
+    public const string Version = "v1.1";
 
     // the patcher keeps working refs in statics and the log goes through Console, so
     // one patch at a time

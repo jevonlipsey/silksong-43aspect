@@ -232,8 +232,22 @@ public static class Program
         il.Emit(OpCodes.Ldarg_0); il.Emit(OpCodes.Ldfld, yLockMin); il.Emit(OpCodes.Stloc, lo);
         il.Emit(OpCodes.Ldarg_0); il.Emit(OpCodes.Ldfld, yLockMax); il.Emit(OpCodes.Stloc, hi);
         il.Emit(OpCodes.Br, call);
-        il.Append(elseL); il.Emit(OpCodes.Stloc, lo);
-        il.Emit(OpCodes.Ldarg_0); il.Emit(OpCodes.Ldfld, yLimit); il.Emit(OpCodes.Stloc, hi);
+        if (IsMinMaxLimit(yLimit))
+        {
+            // newer builds: yLimit is a MinMaxFloat set in GetTilemapInfo. Start is 8.3 when the bottom edge
+            // is clamped (float.MinValue when it is open), End is sceneHeight - 8.3 (float.MaxValue when open)
+            var (start, end) = MinMaxFields(m, yLimit);
+            elseL.OpCode = OpCodes.Ldarg_0; elseL.Operand = null;
+            il.Append(elseL); il.Emit(OpCodes.Ldflda, yLimit); il.Emit(OpCodes.Ldfld, start); il.Emit(OpCodes.Stloc, lo);
+            il.Emit(OpCodes.Ldarg_0); il.Emit(OpCodes.Ldflda, yLimit); il.Emit(OpCodes.Ldfld, end); il.Emit(OpCodes.Stloc, hi);
+        }
+        else
+        {
+            // original release: yLimit is a float (top limit) and the bottom limit is the literal 8.3
+            if (yLimit.FieldType.MetadataType != MetadataType.Single) throw new Exception($"CameraController.yLimit has an unknown type ({yLimit.FieldType.FullName})");
+            il.Append(elseL); il.Emit(OpCodes.Stloc, lo);
+            il.Emit(OpCodes.Ldarg_0); il.Emit(OpCodes.Ldfld, yLimit); il.Emit(OpCodes.Stloc, hi);
+        }
         il.Append(call); il.Emit(OpCodes.Ldloc, lo); il.Emit(OpCodes.Ldloc, hi);
         il.Emit(OpCodes.Call, getMult);
         il.Emit(OpCodes.Call, adjustY);
@@ -241,6 +255,14 @@ public static class Program
         cc.Methods.Add(fix);
         return fix;
     }
+
+    /// true when CameraController.yLimit is TeamCherry.SharedUtils.MinMaxFloat (game updates from late 2026 on)
+    public static bool IsMinMaxLimit(FieldReference yLimit) =>
+        yLimit.FieldType.Name == "MinMaxFloat" && yLimit.FieldType.Namespace == "TeamCherry.SharedUtils";
+
+    static (FieldReference start, FieldReference end) MinMaxFields(ModuleDefinition m, FieldReference yLimit) =>
+        (new FieldReference("Start", m.TypeSystem.Single, yLimit.FieldType),
+         new FieldReference("End", m.TypeSystem.Single, yLimit.FieldType));
 
     // right before SmoothDamp, adjust destination.y:
     //   destination.y = Fix43Y(destination.y);
